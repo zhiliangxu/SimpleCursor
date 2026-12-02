@@ -1,8 +1,11 @@
 # SimpleCursor with the Microsoft Copilot SDK
 
-This version uses the [Microsoft Copilot SDK for Python](https://github.com/microsoft/copilot-sdk/tree/main/python).
-The SDK manages the conversation and model/tool loop. SimpleCursor supplies five
-local tools: `list_dir`, `read_file`, `search`, `write_file`, and `run_command`.
+The minimal example, [simplecursor.py](./simplecursor.py), opens a
+[`coding-agent` session](https://github.com/microsoft/copilot-sdk/tree/v2.0.1/python),
+appends `SYSTEM_PROMPT` to the SDK's instructions, and calls `send_and_wait` once
+with the user's task. The Copilot runtime chooses the model's built-in tools,
+executes them, feeds their results back to the model, and returns the final reply.
+There is no tool registry or agent loop in the application.
 
 ## Setup and run
 
@@ -25,17 +28,23 @@ run `python -m copilot download-runtime --in-process`.
 ## CLI
 
 ```text
-python simplecursor.py "<task>" [--verbose] [--auto-approve] [--max-steps N] [--model MODEL]
+python simplecursor.py "<task>" [--model MODEL] [--auto-approve]
 ```
 
-- Every model turn prints `Step N`, and tool names and arguments appear before execution.
-- `--verbose` also shows the SimpleCursor prompt, messages, and tool results.
-- `--max-steps N` caps model turns, not individual tool calls (default: 15).
-- `--model MODEL` selects a model available to your Copilot account. Omit it for the SDK default.
-- Read, list, search and write paths are relative to the **current working directory**.
-  Writes and commands require an explicit `y`; any other answer denies that call.
-  `--auto-approve` skips those prompts. Commands run in a real shell with your
-  account's permissions, **not** in a sandbox; use automatic approval only in a
-  trusted workspace.
+Start in the directory you want to work on. Omit `--model` to use the SDK default.
+When the runtime requests permission, the CLI shows the request and waits for
+`y` to approve it once. Other answers and end-of-input deny it. This is not a
+prompt before *every* tool call: the runtime decides which actions need approval.
+`--auto-approve` uses the SDK's automatic approval handler; use it only in a
+trusted workspace. The system prompt is guidance, not a filesystem sandbox.
 
-Run the offline tool and turn-limit tests from this directory with `python -m unittest`.
+## Compare the other examples
+
+| Entry point | What the application controls |
+| --- | --- |
+| [simplecursor-builtin-tools.py](./simplecursor-builtin-tools.py) | Enforces a fixed set of native tools (`view`, `grep`, `create`, `edit`, and `powershell` or `bash`). Checks paths and asks before each change or command. Rejects models that substitute other tools. |
+| [simplecursor-custom-tools.py](./simplecursor-custom-tools.py) | Implements its own read, list, search, write and shell tools, including approvals. |
+
+These two examples also support `--verbose` for a per-turn trace and `--max-steps N`
+for a hard turn limit. The minimal entry point leaves the loop to the runtime.
+Run the offline tests for the examples from this directory with `python -m unittest`.

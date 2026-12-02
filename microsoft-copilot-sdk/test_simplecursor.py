@@ -3,101 +3,142 @@ import io
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
+from importlib import import_module
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
-from copilot import CopilotSession, ToolInvocation, ToolResult
-from copilot.session_events import SessionEvent, session_event_from_dict
+from copilot import CopilotClient, CopilotSession
+from copilot.rpc import PermissionDecisionApproveOnce, PermissionDecisionReject
+from copilot.session import PreToolUseHookOutput
+from copilot.session_events import PermissionRequestRead, SessionEvent, session_event_from_dict
 
-from simplecursor import MAX_FILE_CHARS, MAX_SEARCH_MATCHES, TurnTrace, build_tools
+from simplecursor import run_agent
+
+fixed = import_module("simplecursor-builtin-tools")
 
 
-class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
+def event(kind: str, **data: object) -> SessionEvent:
+    return session_event_from_dict({
+        "type": kind, "data": data, "id": str(uuid4()), "parentId": None,
+        "timestamp": "2026-01-01T00:00:00Z",
+    })
+
+
+class HarnessAgentTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.client = MagicMock(spec=CopilotClient)
+        self.client.__aenter__.return_value = self.client
+        self.client.get_auth_status.return_value = SimpleNamespace(is_authenticated=True)
+        self.session = MagicMock(spec=CopilotSession)
+        self.session.__aenter__.return_value = self.session
+        self.client.create_session.return_value = self.session
+        self.enterContext(patch("simplecursor.CopilotClient", return_value=self.client))
+
+    async def test_permission_requests_and_final_reply(self) -> None:
+        async def send(task: str, *, timeout: float) -> SessionEvent:
+            confirm = self.client.create_session.call_args.kwargs["permissions"]["on_request"]
+            request = PermissionRequestRead(path="demo.txt", intention="Read the sample")
+            for expected in (PermissionDecisionReject, PermissionDecisionApproveOnce, PermissionDecisionReject):
+                self.assertIsInstance(await confirm(request, {"session_id": "test"}), expected)
+            return event("assistant.message", messageId="1", content="Read the sample.")
+
+        self.session.send_and_wait.side_effect = send
+        with patch("builtins.input", side_effect=["no", "y", EOFError]), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(await run_agent("Read demo.txt"), "Read the sample.")
+        self.assertIn("demo.txt", output.getvalue())
+        self.session.send_and_wait.assert_awaited_once()
+
+    async def test_missing_final_response_is_not_success(self) -> None:
+        self.session.send_and_wait.return_value = None
+        with self.assertRaisesRegex(RuntimeError, "without a text response"):
+            await run_agent("Read the sample")
+
+class ToolGuardTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         temp = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(temp, "workspace")
         self.root.mkdir()
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
 
-    def tools(self, auto_approve: bool = False):
-        definitions = build_tools(self.root, auto_approve=auto_approve, verbose=True, stopped=lambda: False)
-        return {tool.name: tool.handler for tool in definitions}
+    async def check(
+        self, name: str, args: dict[str, object], *, auto: bool = False
+    ) -> PreToolUseHookOutput:
+        guard = fixed.tool_guard(self.root, auto, lambda: False)
+        return await guard({
+            "toolName": name, "toolArgs": args, "workingDirectory": str(self.root),
+            "sessionId": "test", "timestamp": datetime.now(timezone.utc),
+        }, {})
 
-    async def test_denial_and_eof_have_no_side_effects(self) -> None:
-        tools = self.tools()
-        with patch("builtins.input", side_effect=["yes", EOFError]) as prompt:
-            write = await tools["write_file"](ToolInvocation(arguments={"path": "a.txt", "content": "preview"}))
-            command = await tools["run_command"](ToolInvocation(arguments={"command": "echo x > ran.txt"}))
-        for result in (write, command):
-            self.assertEqual(result.result_type, "denied")
-            self.assertEqual(result.text_result_for_llm, "user denied this action")
-        self.assertEqual(list(self.root.iterdir()), [])
-        self.assertEqual(prompt.call_count, 2)
-        self.assertIn('preview: "preview"', self.output.getvalue())
-        self.assertIn('command="echo x > ran.txt"', self.output.getvalue())
+    async def test_each_mutation_needs_explicit_approval(self) -> None:
+        with patch("builtins.input", side_effect=["y", "yes", EOFError]) as prompt:
+            create = await self.check("create", {"path": "a.txt", "file_text": "preview"})
+            edit = await self.check("edit", {"path": "a.txt", "old_str": "a", "new_str": "b"})
+            command = await self.check(fixed.SHELL_TOOL, {"command": "echo test"})
+        self.assertEqual(create["permissionDecision"], "allow")
+        self.assertEqual(create["modifiedArgs"]["path"], str(self.root / "a.txt"))
+        for result in (edit, command):
+            self.assertEqual(result["permissionDecision"], "deny")
+            self.assertEqual(result["permissionDecisionReason"], "user denied this action")
+        self.assertEqual(prompt.call_count, 3)
+        self.assertIn('"file_text": "preview"', self.output.getvalue())
+        self.assertIn('"command": "echo test"', self.output.getvalue())
 
-    async def test_workspace_tools_with_automatic_approval(self) -> None:
-        tools = self.tools(auto_approve=True)
+    async def test_reads_and_auto_approved_commands_do_not_prompt(self) -> None:
+        with patch("builtins.input", side_effect=AssertionError("unexpected prompt")):
+            view = await self.check("view", {"path": "."})
+            grep = await self.check("grep", {"pattern": "hi"})
+            command = await self.check(fixed.SHELL_TOOL, {"command": "echo test"}, auto=True)
+        self.assertEqual(view["modifiedArgs"]["path"], str(self.root))
+        self.assertEqual(grep["modifiedArgs"], {"pattern": "hi", "paths": [str(self.root)]})
+        self.assertEqual(command["permissionDecision"], "allow")
 
-        async def call(name: str, **args: str) -> str:
-            result: ToolResult = await tools[name](ToolInvocation(arguments=args))
-            self.assertEqual(result.result_type, "success", result.text_result_for_llm)
-            return result.text_result_for_llm
-
-        with patch("builtins.input", side_effect=AssertionError("unexpected approval prompt")):
-            content = "needle\n" * (MAX_SEARCH_MATCHES + 1) + "x" * MAX_FILE_CHARS
-            await call("write_file", path="sub/demo.txt", content=content)
-            self.assertEqual(await call("list_dir", path="."), "sub/")
-            read = await call("read_file", path="sub/demo.txt")
-            self.assertTrue(read.startswith(content[:MAX_FILE_CHARS] + "\n..."))
-            matches = (await call("search", query="NEEDLE")).splitlines()
-            self.assertEqual(len(matches), MAX_SEARCH_MATCHES + 1)
-            self.assertEqual(matches[-2], f"{Path('sub', 'demo.txt')}:{MAX_SEARCH_MATCHES}: needle")
-            self.assertEqual(await call("run_command", command="echo verified"), "exit_code=0\nverified")
-
-    async def test_all_file_tools_reject_parent_paths(self) -> None:
-        outside = self.root.parent / "outside.txt"
-        outside.write_text("unchanged", encoding="utf-8")
-        tools = self.tools(auto_approve=True)
+    async def test_auto_approval_does_not_expand_tool_or_workspace_access(self) -> None:
         for name, args in (
-            ("list_dir", {"path": ".."}),
-            ("read_file", {"path": "../outside.txt"}),
-            ("search", {"query": "unchanged", "path": ".."}),
-            ("write_file", {"path": str(outside), "content": "changed"}),
+            ("view", {"path": ".."}),
+            ("grep", {"pattern": "text", "paths": [".", ".."]}),
+            ("edit", {"path": str(self.root.parent / "outside.txt")}),
+            ("apply_patch", {"patch": "unlisted"}),
+            (fixed.SHELL_TOOL, {"command": "echo test", "detach": True}),
         ):
             with self.subTest(tool=name):
-                result = await tools[name](ToolInvocation(arguments=args))
-                self.assertEqual(result.result_type, "failure")
-                self.assertIn("path escapes working directory", result.text_result_for_llm)
-        self.assertEqual(outside.read_text(encoding="utf-8"), "unchanged")
+                result = await self.check(name, args, auto=True)
+                self.assertEqual(result["permissionDecision"], "deny")
 
-    async def test_recursive_search_does_not_read_through_an_external_link(self) -> None:
+    async def test_file_tool_cannot_follow_external_symlink(self) -> None:
         outside = self.root.parent / "outside.txt"
         outside.write_text("external", encoding="utf-8")
         try:
             (self.root / "link").symlink_to(outside)
         except PermissionError:
             self.skipTest("Creating symlinks is not permitted on this host")
-        tools = self.tools()
-        result = await tools["search"](ToolInvocation(arguments={"query": "external"}))
-        self.assertEqual(result.text_result_for_llm, "(no matches)")
-        result = await tools["read_file"](ToolInvocation(arguments={"path": "link"}))
-        self.assertEqual(result.result_type, "failure")
+        result = await self.check("create", {"path": "link"}, auto=True)
+        self.assertEqual(result["permissionDecision"], "deny")
+        self.assertIn("path escapes working directory", result["permissionDecisionReason"])
+
+
+class NativeToolSetTests(unittest.IsolatedAsyncioTestCase):
+    async def test_refuses_missing_or_additional_model_tools(self) -> None:
+        session = MagicMock(spec=CopilotSession)
+        api = session.rpc.tools
+        api.initialize_and_validate = AsyncMock()
+        for names in (["view", "rg", fixed.SHELL_TOOL], [*fixed.BUILTIN_TOOLS, "web_fetch"]):
+            with self.subTest(names=names):
+                api.get_current_metadata = AsyncMock(return_value=SimpleNamespace(
+                    tools=[SimpleNamespace(name=name) for name in names]
+                ))
+                with self.assertRaisesRegex(RuntimeError, "test-model.*Select a compatible model"):
+                    await fixed.require_builtin_tools(session, "test-model")
 
 
 class TurnLimitTests(unittest.IsolatedAsyncioTestCase):
     async def test_last_allowed_turn_can_finish_or_request_tools(self) -> None:
-        def event(kind: str, **data: object) -> SessionEvent:
-            return session_event_from_dict({
-                "type": kind, "data": data, "id": str(uuid4()), "parentId": None,
-                "timestamp": "2026-01-01T00:00:00Z",
-            })
-
         for final_answer in (False, True):
             with self.subTest(final_answer=final_answer):
                 session = MagicMock(spec=CopilotSession)
-                requests = [{"toolCallId": str(n), "name": "read_file"} for n in (1, 2)]
+                requests = [{"toolCallId": str(n), "name": "view"} for n in (1, 2)]
 
                 async def send(task: str, *, timeout: float) -> SessionEvent:
                     observe = session.on.call_args.args[0]
@@ -113,7 +154,7 @@ class TurnLimitTests(unittest.IsolatedAsyncioTestCase):
 
                 session.send_and_wait.side_effect = send
                 with redirect_stdout(io.StringIO()) as output:
-                    await asyncio.wait_for(TurnTrace(2, False).run(session, "test"), timeout=2)
+                    await asyncio.wait_for(fixed.TurnTrace(2, False).run(session, "test"), timeout=2)
                 lines = output.getvalue().splitlines()
                 self.assertEqual(lines[:2], ["Step 1", "Step 2"])
                 if final_answer:
