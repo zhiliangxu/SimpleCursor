@@ -1,0 +1,9 @@
+[package]
+name = "snake_rs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+font8x8 = "0.3"
+minifb = "0.28"
+quad-rand = "0.2"
